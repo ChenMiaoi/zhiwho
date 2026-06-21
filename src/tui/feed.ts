@@ -86,16 +86,20 @@ type FeedState = {
   scrollOffset: number;
 };
 
-const FEED_MODES: Record<FeedMode, { label: string; url: string; cacheKey: string }> = {
+const FEED_MODES: Record<FeedMode, { label: string; url: string; cacheKey: string; color: string; activeBg: string }> = {
   recommend: {
     label: '推荐',
     url: 'https://www.zhihu.com/',
     cacheKey: 'tui:recommend-feed',
+    color: '#38bdf8',
+    activeBg: '#075985',
   },
   hot: {
     label: '热门',
     url: 'https://www.zhihu.com/hot',
     cacheKey: 'tui:hot-feed',
+    color: '#f97316',
+    activeBg: '#9a3412',
   },
 };
 
@@ -1493,8 +1497,11 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
     clearScreen();
     const width = contentWidth();
     const modeLine = (Object.keys(FEED_MODES) as FeedMode[]).map(mode => {
-      const label = FEED_MODES[mode].label;
-      return mode === feedMode ? '[' + label + ']' : label;
+      const feed = FEED_MODES[mode];
+      const label = ' ' + feed.label + ' ';
+      return mode === feedMode
+        ? chalk.bgHex(feed.activeBg).hex('#f8fafc')(label)
+        : chalk.hex(feed.color)(feed.label);
     }).join(' / ');
     printHeader(APP_NAME, modeLine + ' · ' + items.length + ' 条内容 · ↑↓ 选择 · Enter 查看');
     console.log('');
