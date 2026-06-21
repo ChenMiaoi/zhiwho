@@ -76,10 +76,28 @@ const TYPE_ACCENTS: Record<string, (s: string) => string> = {
   video: chalk.hex('#fb7185'),
 };
 
-const FEED_URL = 'https://www.zhihu.com/';
-const FEED_CACHE_KEY = 'tui:recommend-feed';
 const PROFILE_CACHE_KEY = 'tui:profile';
 const APP_NAME = 'Zhiwho';
+
+type FeedMode = 'recommend' | 'hot';
+type FeedState = {
+  items: FeedItem[];
+  selectedIndex: number;
+  scrollOffset: number;
+};
+
+const FEED_MODES: Record<FeedMode, { label: string; url: string; cacheKey: string }> = {
+  recommend: {
+    label: '推荐',
+    url: 'https://www.zhihu.com/',
+    cacheKey: 'tui:recommend-feed',
+  },
+  hot: {
+    label: '热门',
+    url: 'https://www.zhihu.com/hot',
+    cacheKey: 'tui:hot-feed',
+  },
+};
 
 type ProfileCategory = 'dynamic' | 'answers' | 'articles' | 'questions' | 'pins' | 'videos';
 
@@ -108,6 +126,11 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
   let items: FeedItem[] = [];
   let selectedIndex = 0;
   let scrollOffset = 0;
+  let feedMode: FeedMode = 'recommend';
+  const feedStates: Record<FeedMode, FeedState> = {
+    recommend: { items: [], selectedIndex: 0, scrollOffset: 0 },
+    hot: { items: [], selectedIndex: 0, scrollOffset: 0 },
+  };
   let viewingDetail = false;
   let detailPages: DetailPage[] = [];
   let detailPageIndex = 0;
@@ -210,6 +233,21 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
   };
   const pad = (value: string, width: number) => value + ' '.repeat(Math.max(0, width - displayWidth(value)));
   const isSupportedArticleFile = (filePath: string) => /\.(md|markdown|tex)$/i.test(filePath);
+  const activeFeed = () => FEED_MODES[feedMode];
+  const activeFeedLabel = () => activeFeed().label;
+  const saveFeedState = () => {
+    feedStates[feedMode] = {
+      items,
+      selectedIndex,
+      scrollOffset,
+    };
+  };
+  const restoreFeedState = () => {
+    const state = feedStates[feedMode];
+    items = state.items;
+    selectedIndex = state.selectedIndex;
+    scrollOffset = state.scrollOffset;
+  };
   const compactProfileStats = (value: string) => {
     const text = value.replace(/[\u200B-\u200D\uFEFF]/g, ' ').replace(/\s+/g, ' ').trim();
     const parts: string[] = [];
@@ -315,6 +353,8 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
         '.Topstory-mainColumn .ContentItem',
         '.TopstoryItem .ContentItem',
         '.Card.TopstoryItem .ContentItem',
+        '.HotList-list .HotItem',
+        '.HotItem',
         'main .List-item .ContentItem',
         '.Question-mainColumn .ContentItem',
       ];
@@ -324,20 +364,22 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
         if (cards.length > 0) break;
       }
       if (cards.length === 0) {
-        cards = Array.from(document.querySelectorAll('.ContentItem'));
+        cards = Array.from(document.querySelectorAll('.ContentItem, .HotItem'));
       }
       return cards.slice(${startIndex}).map((item, offset) => {
-        const titleEl = item.querySelector('.ContentItem-title a, h2 a, a[data-za-detail-view-id]');
+        const titleEl = item.querySelector('.ContentItem-title a, h2 a, a[data-za-detail-view-id], .HotItem-title, .HotItem-title a');
         if (!titleEl) return null;
         const title = titleEl.textContent?.trim() || '';
-        const url = normalizeUrl(titleEl.getAttribute('href') || '');
+        const linkEl = titleEl.closest?.('a') || titleEl.querySelector?.('a') || item.querySelector('a[href*="/question/"], a[href*="/answer/"], a[href*="/p/"], a[href*="/pin/"], a[href*="/zvideo/"]');
+        const url = normalizeUrl(linkEl?.getAttribute('href') || titleEl.getAttribute?.('href') || '');
         if (!isFeedContentUrl(url)) return null;
         const authorEl = item.querySelector('.AuthorInfo-name a, .UserLink-link, .AuthorInfo-name');
         const author = authorEl?.textContent?.trim() || '';
-        const excerptEl = item.querySelector('.RichContent-inner, .RichText, .ContentItem-actions');
+        const excerptEl = item.querySelector('.RichContent-inner, .RichText, .HotItem-excerpt, .ContentItem-actions');
         const excerpt = excerptEl?.textContent?.trim()?.replace(/\\s+/g, ' ').substring(0, 120) || '';
-        const upvoteEl = item.querySelector('.VoteButton--up');
-        const upvotes = upvoteEl?.textContent?.replace(/[^0-9]/g, '') || '0';
+        const upvoteEl = item.querySelector('.VoteButton--up, .HotItem-metrics');
+        const metricText = upvoteEl?.textContent?.trim()?.replace(/\\s+/g, ' ') || '';
+        const upvotes = metricText.replace(/[^0-9]/g, '') || '0';
         return {
           index: ${startIndex} + offset,
           type: getType(url),
@@ -345,7 +387,7 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
           excerpt,
           author,
           url,
-          stats: upvotes !== '0' ? upvotes + ' 赞同' : '',
+          stats: metricText || (upvotes !== '0' ? upvotes + ' 赞同' : ''),
         };
       }).filter(Boolean);
     })()
@@ -375,7 +417,7 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (!closed && Date.now() < deadline) {
       await sleep(300);
-      const count = await browser.evaluate<number>('document.querySelectorAll(".ContentItem").length');
+      const count = await browser.evaluate<number>('document.querySelectorAll(".ContentItem, .HotItem").length');
       if (count > beforeCount) return count;
     }
     return beforeCount;
@@ -397,9 +439,9 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
       if (attempt > 0 && collected.length === 0) {
         await sleep(1000);
       }
-      status = `正在加载推荐页… ${collected.length}/${targetCount}`;
+      status = `正在加载${activeFeedLabel()}页… ${collected.length}/${targetCount}`;
       render();
-      const beforeDomCount = await browser.evaluate<number>('document.querySelectorAll(".ContentItem").length');
+      const beforeDomCount = await browser.evaluate<number>('document.querySelectorAll(".ContentItem, .HotItem").length');
       await prepareFeedViewport(attempt);
       await waitForFeedGrowth(beforeDomCount);
       const beforeUniqueCount = collected.length;
@@ -408,7 +450,7 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
         if (!merged.has(item.url)) merged.set(item.url, item);
       }
       collected = normalizeItems([...merged.values()]);
-      const afterCount = await browser.evaluate<number>('document.querySelectorAll(".ContentItem").length');
+      const afterCount = await browser.evaluate<number>('document.querySelectorAll(".ContentItem, .HotItem").length');
       stalledAttempts = afterCount <= beforeDomCount && collected.length <= beforeUniqueCount ? stalledAttempts + 1 : 0;
       if (stalledAttempts >= 3) break;
     }
@@ -447,12 +489,13 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
   };
 
   const loadFeed = async (mode: 'replace' | 'refresh' = 'replace') => {
-    const cached = await readCache<FeedItem[]>(FEED_CACHE_KEY);
+    const feed = activeFeed();
+    const cached = await readCache<FeedItem[]>(feed.cacheKey);
     if (mode === 'replace' && cached && items.length === 0) {
       items = normalizeItems(cached.value);
       selectedIndex = 0;
       scrollOffset = 0;
-      status = formatCacheAge(cached.meta) + ' · 正在刷新推荐页…';
+      status = formatCacheAge(cached.meta) + ` · 正在刷新${feed.label}页…`;
       render();
     }
 
@@ -463,8 +506,8 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
     }
 
     status = mode === 'refresh'
-      ? '正在强制刷新最新推荐内容…'
-      : cached ? formatCacheAge(cached.meta) + ' · 正在刷新推荐页…' : '正在加载推荐页…';
+      ? `正在强制刷新最新${feed.label}内容…`
+      : cached ? formatCacheAge(cached.meta) + ` · 正在刷新${feed.label}页…` : `正在加载${feed.label}页…`;
     render();
 
     try {
@@ -473,7 +516,7 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
         scrollOffset = 0;
       }
       await browser.navigate('about:blank');
-      await browser.navigate(FEED_URL + '?zhtui_refresh=' + Date.now());
+      await browser.navigate(feed.url + (feed.url.includes('?') ? '&' : '?') + 'zhtui_refresh=' + Date.now());
       await sleep(2500);
       if (closed) return;
       await browser.evaluate('window.scrollTo(0, 0)');
@@ -484,11 +527,12 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
         ? '未读取到内容，请确认已登录知乎'
         : items.length < requestedCount
           ? `已刷新 ${items.length} 条；Space 可继续向下加载`
-          : mode === 'refresh' ? `已强制刷新最新 ${items.length} 条` : '';
+          : mode === 'refresh' ? `已强制刷新${feed.label} ${items.length} 条` : '';
       selectedIndex = 0;
       scrollOffset = 0;
+      saveFeedState();
       if (items.length > 0) {
-        await writeCache(FEED_CACHE_KEY, items);
+        await writeCache(feed.cacheKey, items);
       }
     } catch (err) {
       status = (cached ? formatCacheAge(cached.meta) + ' · ' : '') + '加载失败: ' + (err instanceof Error ? err.message : String(err));
@@ -516,8 +560,9 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
       const existing = new Set(items.map(item => item.url));
       const appended = nextItems.filter(item => !existing.has(item.url));
       items = normalizeItems([...items, ...appended]);
+      saveFeedState();
       if (items.length > 0) {
-        await writeCache(FEED_CACHE_KEY, items);
+        await writeCache(activeFeed().cacheKey, items);
       }
       status = appended.length > 0 ? `已向下加载 ${appended.length} 条，共 ${items.length} 条` : `没有更多历史内容，当前 ${beforeLen} 条`;
     } catch (err) {
@@ -525,6 +570,18 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
     }
 
     render();
+  };
+
+  const switchFeedMode = async (nextMode: FeedMode) => {
+    if (feedMode === nextMode) return;
+    saveFeedState();
+    feedMode = nextMode;
+    restoreFeedState();
+    status = '';
+    render();
+    if (items.length === 0) {
+      await loadFeed();
+    }
   };
 
   const printHeader = (title: string, subtitle?: string) => {
@@ -1419,7 +1476,7 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
     render();
     try {
       if (browser.isAlive()) {
-        await browser.navigate(FEED_URL);
+        await browser.navigate(activeFeed().url);
         await sleep(1000);
         if (closed) return;
       }
@@ -1435,7 +1492,11 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
 
     clearScreen();
     const width = contentWidth();
-    printHeader(APP_NAME, items.length + ' 条内容 · ↑↓ 选择 · Enter 查看 · Space 向下加载');
+    const modeLine = (Object.keys(FEED_MODES) as FeedMode[]).map(mode => {
+      const label = FEED_MODES[mode].label;
+      return mode === feedMode ? '[' + label + ']' : label;
+    }).join(' / ');
+    printHeader(APP_NAME, modeLine + ' · ' + items.length + ' 条内容 · ↑↓ 选择 · Enter 查看');
     console.log('');
 
     let rowsUsed = 0;
@@ -1476,7 +1537,7 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
 
     console.log(separator());
     console.log(chalk.hex('#64748b')('  ' + truncate('↑↓/PgUp/PgDn 移动 · Enter 查看 · Space 向下加载更多', width - 2)));
-    console.log(chalk.hex('#64748b')('  ' + truncate('r 强制刷新最新 · u 上传 · m 我的 · q 退出', width - 2)));
+    console.log(chalk.hex('#64748b')('  ' + truncate('Tab/←→ 切换推荐/热门 · r 刷新当前 · u 上传 · m 我的 · q 退出', width - 2)));
   };
 
   const keepSelectionVisible = () => {
@@ -1733,6 +1794,11 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
       selectedIndex = Math.min(Math.max(0, items.length - 1), selectedIndex + 1);
       keepSelectionVisible();
       render();
+      return;
+    }
+
+    if (key === '\t' || key === '\u001B[D' || key === '\u001B[C') {
+      await switchFeedMode(feedMode === 'recommend' ? 'hot' : 'recommend');
       return;
     }
 
