@@ -1,6 +1,6 @@
 {
   "name": "zhiwho",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zhihu CLI tool with AI agent support",
   "type": "module",
   "main": "dist/index.js",
