@@ -393,6 +393,80 @@ export async function publishArticle(
   return url;
 }
 
+async function clickFirstVisible(locator: ReturnType<Page['locator']>): Promise<boolean> {
+  const count = await locator.count();
+  for (let index = 0; index < count; index++) {
+    const item = locator.nth(index);
+    if (await item.isVisible().catch(() => false)) {
+      await item.click();
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function deleteArticle(
+  browser: ZhihuBrowser,
+  articleUrl: string
+): Promise<void> {
+  await browser.navigate(articleUrl);
+  await new Promise(resolve => setTimeout(resolve, 3000));
+
+  const page = browser.getPage();
+
+  const openedMenu = await clickFirstVisible(page.locator([
+    '.Post-Header button[aria-label*="更多"]',
+    '.Post-Header button[aria-label*="设置"]',
+    '.Post-Header button:has-text("更多")',
+    '.Post-Header .Button:has-text("更多")',
+    '.Post-Header .Popover button',
+    '.Post-Header button',
+    'button[aria-label*="更多"]',
+    'button[aria-label*="More"]',
+    'button:has-text("更多")',
+    '.Button:has-text("更多")',
+  ].join(', ')));
+
+  if (!openedMenu) {
+    throw new Error('未找到文章操作菜单');
+  }
+
+  await new Promise(resolve => setTimeout(resolve, 800));
+
+  const clickedDelete = await clickFirstVisible(page.locator([
+    '[role="menuitem"]:has-text("删除文章")',
+    '[role="menuitem"]:has-text("删除")',
+    '.Menu-item:has-text("删除文章")',
+    '.Menu-item:has-text("删除")',
+    '.Popover-content button:has-text("删除文章")',
+    '.Popover-content button:has-text("删除")',
+    'button:has-text("删除文章")',
+    'button:has-text("删除")',
+  ].join(', ')));
+
+  if (!clickedDelete) {
+    throw new Error('未找到删除文章入口。请确认这是当前账号发布的文章');
+  }
+
+  await new Promise(resolve => setTimeout(resolve, 800));
+
+  const confirmed = await clickFirstVisible(page.locator([
+    '[role="dialog"] button:has-text("确认")',
+    '[role="dialog"] button:has-text("确定")',
+    '[role="dialog"] button:has-text("删除")',
+    '.Modal button:has-text("确认")',
+    '.Modal button:has-text("确定")',
+    '.Modal button:has-text("删除")',
+    'button:has-text("确认删除")',
+  ].join(', ')));
+
+  if (!confirmed) {
+    throw new Error('未找到删除确认按钮，已停在确认界面');
+  }
+
+  await new Promise(resolve => setTimeout(resolve, 2000));
+}
+
 export async function answerQuestion(
   browser: ZhihuBrowser,
   questionUrl: string,

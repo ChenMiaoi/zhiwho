@@ -1,5 +1,6 @@
 import { ZhihuBrowser } from '../core/browser.js';
 import { readCache, writeCache, type CacheMeta } from '../core/cache.js';
+import { deleteArticle } from '../core/zhihu.js';
 import chalk from 'chalk';
 
 interface FeedItem {
@@ -116,6 +117,8 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
   let inputQueue = Promise.resolve();
   let pendingInput = '';
   let pendingInputTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingDeleteUrl: string | null = null;
+  let pendingDeleteUntil = 0;
 
   const terminalColumns = () => Math.max(20, process.stdout.columns || 88);
   const rawTerminalRows = () => Math.max(10, process.stdout.rows || 24);
@@ -224,6 +227,10 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
     url: post.url,
     stats: compactProfileStats(post.stats),
   });
+  const resetDeleteConfirm = () => {
+    pendingDeleteUrl = null;
+    pendingDeleteUntil = 0;
+  };
   const expectedProfileCategoryCount = (category = profileCategory) => {
     if (!profileStats) return 0;
     if (category === 'dynamic') return profileStats.posts.length;
@@ -814,6 +821,57 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
     renderDetailPage();
   };
 
+  const deleteSelectedProfileArticle = async () => {
+    const posts = currentProfilePosts();
+    const post = posts[profileSelectedIndex];
+    if (!post || post.contentType !== 'article' || profileCategory !== 'articles') {
+      resetDeleteConfirm();
+      profileStatus = '只有“我的 > 文章”列表里的文章支持删除';
+      renderProfile();
+      return;
+    }
+
+    const now = Date.now();
+    if (pendingDeleteUrl !== post.url || now > pendingDeleteUntil) {
+      pendingDeleteUrl = post.url;
+      pendingDeleteUntil = now + 8000;
+      profileStatus = '再次按 d 确认删除：' + truncate(post.title, Math.max(12, contentWidth() - 18));
+      renderProfile();
+      return;
+    }
+
+    resetDeleteConfirm();
+    profileStatus = '正在删除文章…';
+    renderProfile();
+
+    try {
+      await deleteArticle(browser, post.url);
+      if (!profileStats) return;
+
+      const removeDeleted = (values?: PersonalPost[]) => values?.filter(item => item.url !== post.url) ?? [];
+      const nextCategoryPosts: Partial<Record<ProfileCategory, PersonalPost[]>> = {};
+      for (const category of PROFILE_CATEGORIES) {
+        const values = profileStats.categoryPosts?.[category.key];
+        if (values) nextCategoryPosts[category.key] = removeDeleted(values);
+      }
+
+      profileStats = {
+        ...profileStats,
+        posts: removeDeleted(profileStats.posts),
+        categoryPosts: nextCategoryPosts,
+        totalPosts: Math.max(0, profileStats.totalPosts - 1),
+        articleCount: Math.max(0, (profileStats.articleCount ?? 1) - 1),
+      };
+      keepProfileSelectionVisible();
+      await writeCache(PROFILE_CACHE_KEY, profileStats);
+      profileStatus = '文章已删除';
+    } catch (err) {
+      profileStatus = '删除失败: ' + (err instanceof Error ? err.message : String(err));
+    }
+
+    renderProfile();
+  };
+
   const loadProfile = async (navigate = true) => {
     viewingProfile = true;
     if (navigate) profileCategory = 'dynamic';
@@ -1102,7 +1160,8 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
     const scrollLabel = posts.length > 0 ? `${Math.min(posts.length, profileScroll + 1)}-${Math.min(posts.length, lastVisibleIndex + 1)}/${posts.length}` : '无内容';
     console.log(separator());
     console.log(chalk.hex('#64748b')('  ' + truncate(scrollLabel, width - 2)));
-    console.log(chalk.hex('#64748b')('  ' + truncate('←→/1-6 分类 · ↑↓ 选择 · Enter 查看 · r 刷新 · Esc 返回 · q 退出', width - 2)));
+    const deleteHint = profileCategory === 'articles' ? ' · d 删除' : '';
+    console.log(chalk.hex('#64748b')('  ' + truncate('←→/1-6 分类 · ↑↓ 选择 · Enter 查看 · r 刷新' + deleteHint + ' · Esc 返回 · q 退出', width - 2)));
   };
 
 
@@ -1260,6 +1319,7 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
         void loadProfileCategory(next.key);
       };
       if (key === '\u001B' || key === '\u007F') {
+        resetDeleteConfirm();
         viewingProfile = false;
         profileStats = null;
         profileScroll = 0;
@@ -1268,34 +1328,45 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
         status = '';
         render();
       } else if (key === '\u001B[A') {
+        resetDeleteConfirm();
         profileSelectedIndex = Math.max(0, profileSelectedIndex - 1);
         keepProfileSelectionVisible();
         renderProfile();
       } else if (key === '\u001B[B') {
+        resetDeleteConfirm();
         profileSelectedIndex = Math.min(maxIndex, profileSelectedIndex + 1);
         keepProfileSelectionVisible();
         renderProfile();
       } else if (isPageUpKey(key)) {
+        resetDeleteConfirm();
         profileSelectedIndex = Math.max(0, profileSelectedIndex - rows);
         keepProfileSelectionVisible();
         renderProfile();
       } else if (isPageDownKey(key)) {
+        resetDeleteConfirm();
         profileSelectedIndex = Math.min(maxIndex, profileSelectedIndex + rows);
         keepProfileSelectionVisible();
         renderProfile();
       } else if (key === '\u001B[D') {
+        resetDeleteConfirm();
         switchCategory(categoryIndex - 1);
       } else if (key === '\u001B[C') {
+        resetDeleteConfirm();
         switchCategory(categoryIndex + 1);
       } else if (/^[1-6]$/.test(key)) {
+        resetDeleteConfirm();
         switchCategory(Number(key) - 1);
       } else if (key === '\r' || key === '\n') {
+        resetDeleteConfirm();
         const post = posts[profileSelectedIndex];
         if (post) {
           viewingProfile = false;
           void showDetail(profilePostToFeedItem(post, profileSelectedIndex), 'profile');
         }
+      } else if (key === 'd') {
+        await deleteSelectedProfileArticle();
       } else if (key === 'r') {
+        resetDeleteConfirm();
         if (profileCategory === 'dynamic') {
           void loadProfile(false);
         } else if (profileStats) {
