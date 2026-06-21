@@ -205,6 +205,31 @@ src/
 
 GitHub Actions runs on pushes and pull requests. The workflow installs dependencies with `npm ci`, type-checks the project, builds TypeScript, and verifies the built CLI can print help.
 
+## Release
+
+Releases are tag-driven. Pushing a semver tag such as `v0.1.0` starts the release workflow.
+
+The release workflow:
+
+1. Verifies that the tag matches `package.json` version.
+2. Installs dependencies with `npm ci`.
+3. Runs type checking and build.
+4. Runs a built CLI smoke test.
+5. Publishes the package to npm with provenance through npm Trusted Publishing/OIDC.
+6. Creates a GitHub Release with generated notes.
+
+Create a release:
+
+```bash
+npm version patch
+git push origin main
+git push origin v0.1.1
+```
+
+For prereleases, use a prerelease version such as `v0.2.0-beta.1`; npm will publish it with the `next` dist-tag.
+
+The first npm version must be published manually before npm Trusted Publishing can be enabled for this package. After enabling Trusted Publishing on npm, the GitHub release workflow does not require an `NPM_TOKEN` secret.
+
 ## Security And Privacy
 
 - Zhiwho is not affiliated with Zhihu.
