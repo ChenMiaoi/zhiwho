@@ -22,6 +22,15 @@ export interface Article {
   author: string;
 }
 
+export interface ArticlePreview {
+  title: string;
+  sourceType: 'markdown' | 'latex';
+  parts: Array<
+    | { type: 'text'; text: string }
+    | { type: 'math'; text: string; displayMode: boolean }
+  >;
+}
+
 const mathAdaptor = liteAdaptor();
 RegisterHTMLHandler(mathAdaptor);
 const texInput = new TeX({ packages: AllPackages });
@@ -168,6 +177,25 @@ async function renderDocumentForZhihu(filePath: string, content: string): Promis
   }
 
   return { title, parts };
+}
+
+export async function previewArticleFile(filePath: string): Promise<ArticlePreview> {
+  const content = await fs.readFile(filePath, 'utf-8');
+  const rendered = await renderDocumentForZhihu(filePath, content);
+  return {
+    title: rendered.title,
+    sourceType: /\.tex$/i.test(filePath) ? 'latex' : 'markdown',
+    parts: rendered.parts.map(part => {
+      if (part.type === 'html') {
+        return { type: 'text', text: part.text };
+      }
+      return {
+        type: 'math',
+        text: part.displayMode ? `$$${part.alt}$$` : `$${part.alt}$`,
+        displayMode: part.displayMode,
+      };
+    }),
+  };
 }
 
 async function pasteRichText(page: Page, html: string, text: string): Promise<void> {

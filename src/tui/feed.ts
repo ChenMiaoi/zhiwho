@@ -1,6 +1,8 @@
 import { ZhihuBrowser } from '../core/browser.js';
 import { readCache, writeCache, type CacheMeta } from '../core/cache.js';
-import { deleteArticle } from '../core/zhihu.js';
+import { deleteArticle, previewArticleFile, publishArticle, type ArticlePreview } from '../core/zhihu.js';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import chalk from 'chalk';
 
 interface FeedItem {
@@ -46,6 +48,13 @@ interface PersonalStats {
   thankedCount?: number;
 }
 
+interface FilePickerEntry {
+  name: string;
+  fullPath: string;
+  isDirectory: boolean;
+  isSupportedFile: boolean;
+}
+
 const TYPE_COLORS: Record<string, (s: string) => string> = {
   question: chalk.green,
   article: chalk.blue,
@@ -67,7 +76,8 @@ const TYPE_ACCENTS: Record<string, (s: string) => string> = {
   video: chalk.hex('#fb7185'),
 };
 
-const FEED_CACHE_KEY = 'tui:feed';
+const FEED_URL = 'https://www.zhihu.com/';
+const FEED_CACHE_KEY = 'tui:recommend-feed';
 const PROFILE_CACHE_KEY = 'tui:profile';
 const APP_NAME = 'Zhiwho';
 
@@ -119,6 +129,17 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
   let pendingInputTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingDeleteUrl: string | null = null;
   let pendingDeleteUntil = 0;
+  let uploadMode: 'picker' | 'preview' | 'publishing' | null = null;
+  let uploadDir = process.cwd();
+  let uploadEntries: FilePickerEntry[] = [];
+  let uploadSelectedIndex = 0;
+  let uploadScroll = 0;
+  let uploadStatus = '';
+  let uploadFilePath = '';
+  let uploadPreview: ArticlePreview | null = null;
+  let uploadPreviewLines: string[] = [];
+  let uploadPreviewScroll = 0;
+  let uploadPublishedUrl = '';
 
   const terminalColumns = () => Math.max(20, process.stdout.columns || 88);
   const rawTerminalRows = () => Math.max(10, process.stdout.rows || 24);
@@ -188,6 +209,7 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
     return output;
   };
   const pad = (value: string, width: number) => value + ' '.repeat(Math.max(0, width - displayWidth(value)));
+  const isSupportedArticleFile = (filePath: string) => /\.(md|markdown|tex)$/i.test(filePath);
   const compactProfileStats = (value: string) => {
     const text = value.replace(/[\u200B-\u200D\uFEFF]/g, ' ').replace(/\s+/g, ' ').trim();
     const parts: string[] = [];
@@ -216,6 +238,12 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
     if (url.includes('/zvideo/')) return 'video';
     return 'question';
   };
+  const isFeedContentUrl = (url: string) =>
+    /\/question\/\d+/.test(url) ||
+    /\/answer\/\d+/.test(url) ||
+    /\/p\/\d+/.test(url) ||
+    /\/pin\/\d+/.test(url) ||
+    /\/zvideo\/\d+/.test(url);
   const profileCategoryLabel = (key = profileCategory) => PROFILE_CATEGORIES.find(category => category.key === key)?.label || '动态';
   const profileCategorySuffix = (key = profileCategory) => PROFILE_CATEGORIES.find(category => category.key === key)?.suffix || '';
   const profilePostToFeedItem = (post: PersonalPost, index: number): FeedItem => ({
@@ -258,7 +286,7 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
   const normalizeItems = (rawItems: FeedItem[]) => {
     const seen = new Set<string>();
     return rawItems
-      .filter(item => item.title && item.url && !seen.has(item.url) && seen.add(item.url))
+      .filter(item => item.title && item.url && isFeedContentUrl(item.url) && !seen.has(item.url) && seen.add(item.url))
       .map((item, index) => ({ ...item, index }));
   };
   const targetFeedCount = () => Math.max(30, terminalRows() + 8);
@@ -277,12 +305,33 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
         if (url.includes('/zvideo/')) return 'video';
         return 'question';
       };
-      const cards = Array.from(document.querySelectorAll('.ContentItem'));
+      const isFeedContentUrl = url =>
+        /\\/question\\/\\d+/.test(url) ||
+        /\\/answer\\/\\d+/.test(url) ||
+        /\\/p\\/\\d+/.test(url) ||
+        /\\/pin\\/\\d+/.test(url) ||
+        /\\/zvideo\\/\\d+/.test(url);
+      const selectors = [
+        '.Topstory-mainColumn .ContentItem',
+        '.TopstoryItem .ContentItem',
+        '.Card.TopstoryItem .ContentItem',
+        'main .List-item .ContentItem',
+        '.Question-mainColumn .ContentItem',
+      ];
+      let cards = [];
+      for (const selector of selectors) {
+        cards = Array.from(document.querySelectorAll(selector));
+        if (cards.length > 0) break;
+      }
+      if (cards.length === 0) {
+        cards = Array.from(document.querySelectorAll('.ContentItem'));
+      }
       return cards.slice(${startIndex}).map((item, offset) => {
         const titleEl = item.querySelector('.ContentItem-title a, h2 a, a[data-za-detail-view-id]');
         if (!titleEl) return null;
         const title = titleEl.textContent?.trim() || '';
         const url = normalizeUrl(titleEl.getAttribute('href') || '');
+        if (!isFeedContentUrl(url)) return null;
         const authorEl = item.querySelector('.AuthorInfo-name a, .UserLink-link, .AuthorInfo-name');
         const author = authorEl?.textContent?.trim() || '';
         const excerptEl = item.querySelector('.RichContent-inner, .RichText, .ContentItem-actions');
@@ -348,7 +397,7 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
       if (attempt > 0 && collected.length === 0) {
         await sleep(1000);
       }
-      status = `正在加载关注页… ${collected.length}/${targetCount}`;
+      status = `正在加载推荐页… ${collected.length}/${targetCount}`;
       render();
       const beforeDomCount = await browser.evaluate<number>('document.querySelectorAll(".ContentItem").length');
       await prepareFeedViewport(attempt);
@@ -397,13 +446,13 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
     cleanup();
   };
 
-  const loadFeed = async (mode: 'replace' | 'prepend' = 'replace') => {
+  const loadFeed = async (mode: 'replace' | 'refresh' = 'replace') => {
     const cached = await readCache<FeedItem[]>(FEED_CACHE_KEY);
     if (mode === 'replace' && cached && items.length === 0) {
       items = normalizeItems(cached.value);
       selectedIndex = 0;
       scrollOffset = 0;
-      status = formatCacheAge(cached.meta) + ' · 正在刷新关注页…';
+      status = formatCacheAge(cached.meta) + ' · 正在刷新推荐页…';
       render();
     }
 
@@ -413,34 +462,29 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
       return;
     }
 
-    status = mode === 'prepend'
-      ? '正在从顶部刷新新内容…'
-      : cached ? formatCacheAge(cached.meta) + ' · 正在刷新关注页…' : '正在加载关注页…';
+    status = mode === 'refresh'
+      ? '正在强制刷新最新推荐内容…'
+      : cached ? formatCacheAge(cached.meta) + ' · 正在刷新推荐页…' : '正在加载推荐页…';
     render();
 
     try {
-      const previousItems = [...items];
-      await browser.navigate('https://www.zhihu.com/follow?zhtui_refresh=' + Date.now());
+      if (mode === 'refresh') {
+        selectedIndex = 0;
+        scrollOffset = 0;
+      }
+      await browser.navigate('about:blank');
+      await browser.navigate(FEED_URL + '?zhtui_refresh=' + Date.now());
       await sleep(2500);
       if (closed) return;
       await browser.evaluate('window.scrollTo(0, 0)');
       const requestedCount = targetFeedCount();
       const refreshedItems = await collectFeedItems(requestedCount);
-      if (previousItems.length > 0) {
-        const existing = new Set(previousItems.map(item => item.url));
-        const newItems = refreshedItems.filter(item => !existing.has(item.url));
-        items = normalizeItems([...newItems, ...previousItems]);
-        status = newItems.length > 0
-          ? `已在顶部加入 ${newItems.length} 条新内容`
-          : `没有新的顶部内容，当前 ${items.length} 条`;
-      } else {
-        items = refreshedItems;
-        status = items.length === 0
-          ? '未读取到内容，请确认已登录知乎'
-          : items.length < requestedCount
-            ? `已刷新 ${items.length} 条；页面暂未返回更多，Space 可重试`
-            : '';
-      }
+      items = refreshedItems;
+      status = items.length === 0
+        ? '未读取到内容，请确认已登录知乎'
+        : items.length < requestedCount
+          ? `已刷新 ${items.length} 条；Space 可继续向下加载`
+          : mode === 'refresh' ? `已强制刷新最新 ${items.length} 条` : '';
       selectedIndex = 0;
       scrollOffset = 0;
       if (items.length > 0) {
@@ -460,7 +504,7 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
       return;
     }
 
-    status = '正在加载更多…';
+    status = '正在向下加载更多历史内容…';
     render();
 
     try {
@@ -475,7 +519,7 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
       if (items.length > 0) {
         await writeCache(FEED_CACHE_KEY, items);
       }
-      status = appended.length > 0 ? `已加载 ${appended.length} 条新内容，共 ${items.length} 条` : `没有更多内容，当前 ${beforeLen} 条`;
+      status = appended.length > 0 ? `已向下加载 ${appended.length} 条，共 ${items.length} 条` : `没有更多历史内容，当前 ${beforeLen} 条`;
     } catch (err) {
       status = '加载失败: ' + (err instanceof Error ? err.message : String(err));
     }
@@ -588,6 +632,199 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
     console.log(separator());
     console.log(chalk.hex('#64748b')('  ' + truncate(scrollLabel, contentWidth() - 2)));
     console.log(chalk.hex('#64748b')('  ' + truncate('↑↓ 滚动 · PgUp/PgDn 翻屏 · ←→ 页面 · l 点赞 · c 回复 · Esc 返回 · q 退出', contentWidth() - 2)));
+  };
+
+  const buildUploadPreviewLines = (preview: ArticlePreview) => {
+    const lines: string[] = [];
+    for (const part of preview.parts) {
+      const text = part.type === 'math' && part.displayMode ? '\n' + part.text + '\n' : part.text;
+      const nextLines = wrapText(text, contentWidth() - 4);
+      if (lines.length > 0 && nextLines.length > 0) lines.push('');
+      lines.push(...nextLines);
+    }
+    return lines.length > 0 ? lines : ['暂无正文内容'];
+  };
+
+  const loadUploadDirectory = async (dirPath = uploadDir) => {
+    uploadMode = 'picker';
+    uploadDir = path.resolve(dirPath);
+    uploadStatus = '正在读取目录…';
+    renderUploadPicker();
+
+    try {
+      const dirents = await fs.readdir(uploadDir, { withFileTypes: true });
+      const entries = dirents
+        .filter(entry => entry.isDirectory() || isSupportedArticleFile(entry.name))
+        .map(entry => {
+          const fullPath = path.join(uploadDir, entry.name);
+          return {
+            name: entry.name,
+            fullPath,
+            isDirectory: entry.isDirectory(),
+            isSupportedFile: !entry.isDirectory() && isSupportedArticleFile(entry.name),
+          };
+        })
+        .sort((a, b) => {
+          if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+          return a.name.localeCompare(b.name, 'zh-CN');
+        });
+
+      const parent = path.dirname(uploadDir);
+      uploadEntries = parent !== uploadDir
+        ? [{ name: '..', fullPath: parent, isDirectory: true, isSupportedFile: false }, ...entries]
+        : entries;
+      uploadSelectedIndex = Math.min(uploadSelectedIndex, Math.max(0, uploadEntries.length - 1));
+      uploadScroll = 0;
+      uploadStatus = uploadEntries.length === 0 ? '当前目录没有 Markdown、LaTeX 文件或子目录' : '';
+    } catch (err) {
+      uploadEntries = [];
+      uploadSelectedIndex = 0;
+      uploadScroll = 0;
+      uploadStatus = '读取目录失败: ' + (err instanceof Error ? err.message : String(err));
+    }
+
+    renderUploadPicker();
+  };
+
+  const keepUploadSelectionVisible = () => {
+    if (uploadEntries.length === 0) {
+      uploadSelectedIndex = 0;
+      uploadScroll = 0;
+      return;
+    }
+    uploadSelectedIndex = Math.max(0, Math.min(uploadEntries.length - 1, uploadSelectedIndex));
+    const rows = Math.max(1, terminalRows() - 9);
+    if (uploadSelectedIndex < uploadScroll) uploadScroll = uploadSelectedIndex;
+    if (uploadSelectedIndex >= uploadScroll + rows) {
+      uploadScroll = Math.max(0, uploadSelectedIndex - rows + 1);
+    }
+  };
+
+  const renderUploadPicker = () => {
+    if (uploadMode !== 'picker' || closed) return;
+    clearScreen();
+    const width = contentWidth();
+    keepUploadSelectionVisible();
+    printHeader('上传文章', truncate(uploadDir, width - 6));
+    console.log('');
+
+    const rows = Math.max(1, terminalRows() - 9);
+    let used = 0;
+    if (uploadEntries.length === 0) {
+      console.log(chalk.hex('#64748b')('  ' + (uploadStatus || '当前目录为空')));
+      used++;
+    } else {
+      for (let i = uploadScroll; i < uploadEntries.length && used < rows; i++) {
+        const entry = uploadEntries[i];
+        const selected = i === uploadSelectedIndex;
+        const marker = selected ? chalk.bgHex('#06b6d4').hex('#020617')(' 选中 ') : chalk.hex('#334155')('      ');
+        const icon = entry.isDirectory ? '目录' : entry.name.toLowerCase().endsWith('.tex') ? 'TeX ' : 'MD  ';
+        const name = entry.isDirectory ? entry.name + '/' : entry.name;
+        console.log(
+          marker + ' ' +
+          chalk.hex(entry.isDirectory ? '#38bdf8' : '#cbd5e1')('[' + icon + '] ') +
+          chalk.hex(selected ? '#f8fafc' : '#cbd5e1')(truncate(name, width - 18))
+        );
+        used++;
+      }
+    }
+    for (let i = used; i < rows; i++) console.log('');
+    if (uploadStatus) {
+      console.log(chalk.hex('#facc15')('  ' + truncate(uploadStatus, width - 2)));
+    }
+    console.log(separator());
+    const scrollLabel = uploadEntries.length > 0 ? `${Math.min(uploadEntries.length, uploadScroll + 1)}-${Math.min(uploadEntries.length, uploadScroll + rows)}/${uploadEntries.length}` : '无内容';
+    console.log(chalk.hex('#64748b')('  ' + truncate(scrollLabel, width - 2)));
+    console.log(chalk.hex('#64748b')('  ' + truncate('↑↓ 选择 · Enter/→ 打开 · ← 返回上级 · Esc 取消 · q 退出', width - 2)));
+  };
+
+  const openUploadEntry = async () => {
+    const entry = uploadEntries[uploadSelectedIndex];
+    if (!entry) return;
+    if (entry.isDirectory) {
+      uploadSelectedIndex = 0;
+      await loadUploadDirectory(entry.fullPath);
+      return;
+    }
+    if (!entry.isSupportedFile) {
+      uploadStatus = '目前只支持 Markdown 和 LaTeX 文件';
+      renderUploadPicker();
+      return;
+    }
+
+    uploadStatus = '正在生成预览…';
+    renderUploadPicker();
+    try {
+      uploadFilePath = entry.fullPath;
+      uploadPreview = await previewArticleFile(entry.fullPath);
+      uploadPreviewLines = buildUploadPreviewLines(uploadPreview);
+      uploadPreviewScroll = 0;
+      uploadPublishedUrl = '';
+      uploadStatus = '';
+      uploadMode = 'preview';
+      renderUploadPreview();
+    } catch (err) {
+      uploadStatus = '预览失败: ' + (err instanceof Error ? err.message : String(err));
+      renderUploadPicker();
+    }
+  };
+
+  const renderUploadPreview = () => {
+    if ((uploadMode !== 'preview' && uploadMode !== 'publishing') || closed) return;
+    clearScreen();
+    const width = contentWidth();
+    const preview = uploadPreview;
+    const title = preview?.title || path.basename(uploadFilePath) || '文章预览';
+    const subtitle = [
+      preview?.sourceType === 'latex' ? 'LaTeX' : 'Markdown',
+      uploadFilePath,
+    ].filter(Boolean).join(' · ');
+    printHeader(truncate(title, width - 6), truncate(subtitle, width - 6));
+    console.log('');
+
+    const rows = Math.max(3, terminalRows() - 10);
+    const maxScroll = Math.max(0, uploadPreviewLines.length - rows);
+    uploadPreviewScroll = Math.max(0, Math.min(maxScroll, uploadPreviewScroll));
+    const visible = uploadPreviewLines.slice(uploadPreviewScroll, uploadPreviewScroll + rows);
+    for (const line of visible) {
+      renderRichDetailLine(line, width);
+    }
+    for (let i = visible.length; i < rows; i++) console.log('');
+    if (uploadStatus) {
+      console.log(chalk.hex(uploadMode === 'publishing' ? '#facc15' : '#22c55e')('  ' + truncate(uploadStatus, width - 2)));
+    }
+    if (uploadPublishedUrl) {
+      console.log(chalk.hex('#60a5fa')('  ' + truncate(uploadPublishedUrl, width - 2)));
+    }
+    console.log(separator());
+    const scrollLabel = uploadPreviewLines.length > rows ? `行 ${uploadPreviewScroll + 1}-${Math.min(uploadPreviewLines.length, uploadPreviewScroll + rows)}/${uploadPreviewLines.length}` : '全文已显示';
+    console.log(chalk.hex('#64748b')('  ' + truncate(scrollLabel, width - 2)));
+    const hint = uploadMode === 'publishing'
+      ? '正在上传，请稍候 · q 退出'
+      : uploadPublishedUrl
+        ? 'Esc 返回文件选择 · q 退出'
+        : '↑↓ 滚动 · PgUp/PgDn 翻屏 · y 确认上传 · Esc 返回文件选择 · q 退出';
+    console.log(chalk.hex('#64748b')('  ' + truncate(hint, width - 2)));
+  };
+
+  const publishUploadPreview = async () => {
+    if (!uploadFilePath || uploadMode === 'publishing') return;
+    uploadMode = 'publishing';
+    uploadStatus = '正在上传到知乎…';
+    uploadPublishedUrl = '';
+    renderUploadPreview();
+
+    try {
+      const url = await publishArticle(browser, uploadFilePath);
+      uploadPublishedUrl = 'URL: ' + url;
+      uploadStatus = '上传完成';
+      uploadMode = 'preview';
+    } catch (err) {
+      uploadStatus = '上传失败: ' + (err instanceof Error ? err.message : String(err));
+      uploadMode = 'preview';
+    }
+
+    renderUploadPreview();
   };
 
   const showDetail = async (item: FeedItem, returnView: 'feed' | 'profile' = 'feed') => {
@@ -1182,7 +1419,7 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
     render();
     try {
       if (browser.isAlive()) {
-        await browser.navigate('https://www.zhihu.com/follow');
+        await browser.navigate(FEED_URL);
         await sleep(1000);
         if (closed) return;
       }
@@ -1194,11 +1431,11 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
   };
 
   const render = () => {
-    if (viewingDetail || viewingProfile || closed) return;
+    if (uploadMode || viewingDetail || viewingProfile || closed) return;
 
     clearScreen();
     const width = contentWidth();
-    printHeader(APP_NAME, items.length + ' 条内容 · ↑↓ 选择 · Enter 查看 · Space 加载更多');
+    printHeader(APP_NAME, items.length + ' 条内容 · ↑↓ 选择 · Enter 查看 · Space 向下加载');
     console.log('');
 
     let rowsUsed = 0;
@@ -1238,8 +1475,8 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
     }
 
     console.log(separator());
-    console.log(chalk.hex('#64748b')('  ' + truncate('↑↓/PgUp/PgDn 移动 · Enter 查看 · Space 更多', width - 2)));
-    console.log(chalk.hex('#64748b')('  ' + truncate('m 我的 · r 刷新 · q 退出', width - 2)));
+    console.log(chalk.hex('#64748b')('  ' + truncate('↑↓/PgUp/PgDn 移动 · Enter 查看 · Space 向下加载更多', width - 2)));
+    console.log(chalk.hex('#64748b')('  ' + truncate('r 强制刷新最新 · u 上传 · m 我的 · q 退出', width - 2)));
   };
 
   const keepSelectionVisible = () => {
@@ -1263,6 +1500,10 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
     if (closed) return;
     if (replyTarget) {
       renderReplyPrompt();
+    } else if (uploadMode === 'picker') {
+      renderUploadPicker();
+    } else if (uploadMode === 'preview' || uploadMode === 'publishing') {
+      renderUploadPreview();
     } else if (viewingProfile) {
       renderProfile();
     } else if (viewingDetail) {
@@ -1306,6 +1547,68 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
 
     if (key === 'q') {
       exitTUI();
+      return;
+    }
+
+    if (uploadMode === 'picker') {
+      const rows = Math.max(1, terminalRows() - 9);
+      if (key === '\u001B') {
+        uploadMode = null;
+        uploadStatus = '';
+        render();
+      } else if (key === '\u001B[A') {
+        uploadSelectedIndex = Math.max(0, uploadSelectedIndex - 1);
+        keepUploadSelectionVisible();
+        renderUploadPicker();
+      } else if (key === '\u001B[B') {
+        uploadSelectedIndex = Math.min(Math.max(0, uploadEntries.length - 1), uploadSelectedIndex + 1);
+        keepUploadSelectionVisible();
+        renderUploadPicker();
+      } else if (isPageUpKey(key)) {
+        uploadSelectedIndex = Math.max(0, uploadSelectedIndex - rows);
+        keepUploadSelectionVisible();
+        renderUploadPicker();
+      } else if (isPageDownKey(key)) {
+        uploadSelectedIndex = Math.min(Math.max(0, uploadEntries.length - 1), uploadSelectedIndex + rows);
+        keepUploadSelectionVisible();
+        renderUploadPicker();
+      } else if (key === '\u001B[D') {
+        uploadSelectedIndex = 0;
+        await loadUploadDirectory(path.dirname(uploadDir));
+      } else if (key === '\u001B[C' || key === '\r' || key === '\n') {
+        await openUploadEntry();
+      } else if (key === 'r') {
+        await loadUploadDirectory(uploadDir);
+      }
+      return;
+    }
+
+    if (uploadMode === 'preview' || uploadMode === 'publishing') {
+      if (uploadMode === 'publishing') {
+        renderUploadPreview();
+        return;
+      }
+      const rows = Math.max(3, terminalRows() - 10);
+      const maxScroll = Math.max(0, uploadPreviewLines.length - rows);
+      if (key === '\u001B') {
+        uploadMode = 'picker';
+        uploadStatus = '';
+        renderUploadPicker();
+      } else if (key === '\u001B[A') {
+        uploadPreviewScroll = Math.max(0, uploadPreviewScroll - 1);
+        renderUploadPreview();
+      } else if (key === '\u001B[B') {
+        uploadPreviewScroll = Math.min(maxScroll, uploadPreviewScroll + 1);
+        renderUploadPreview();
+      } else if (isPageUpKey(key)) {
+        uploadPreviewScroll = Math.max(0, uploadPreviewScroll - rows);
+        renderUploadPreview();
+      } else if (isPageDownKey(key)) {
+        uploadPreviewScroll = Math.min(maxScroll, uploadPreviewScroll + rows);
+        renderUploadPreview();
+      } else if (key === 'y' && !uploadPublishedUrl) {
+        await publishUploadPreview();
+      }
       return;
     }
 
@@ -1455,13 +1758,20 @@ export async function startTUI(browser: ZhihuBrowser): Promise<void> {
         }
         break;
       case 'r':
-        await loadFeed('prepend');
+        await loadFeed('refresh');
         break;
       case ' ':
         await loadMore();
         break;
       case 'm':
         void loadProfile();
+        break;
+      case 'u':
+        uploadSelectedIndex = 0;
+        uploadScroll = 0;
+        uploadPreviewScroll = 0;
+        uploadPublishedUrl = '';
+        void loadUploadDirectory(uploadDir);
         break;
     }
   };
