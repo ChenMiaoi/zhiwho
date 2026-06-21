@@ -1,3 +1,8 @@
+---
+name: git-commit-spec
+description: Use when creating, reviewing, or suggesting git commit messages in this repository; enforces the zhiwho Conventional Commits style, scopes, body/footer guidance, and verification expectations.
+---
+
 # Git Commit Specification
 
 Zhiwho uses a Conventional Commits style history. Commit messages should be concise, machine-readable, and useful to maintainers reviewing changes months later.
@@ -135,8 +140,7 @@ BREAKING CHANGE: --headless-feed was removed. Use config set headless
 instead.
 ```
 
-Use breaking-change markers for changes that require users, scripts, or
-stored local data to be updated.
+Use breaking-change markers for changes that require users, scripts, or stored local data to be updated.
 
 ## Reverts
 
