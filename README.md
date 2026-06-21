@@ -226,4 +226,4 @@ npm run build
 
 ## License
 
-MIT
+Zhiwho is released under the [MIT License](LICENSE).
